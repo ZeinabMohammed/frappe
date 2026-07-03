@@ -6,7 +6,7 @@ import copy
 import datetime
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from functools import cached_property, lru_cache
 
@@ -385,6 +385,13 @@ from {tables}
 		args.order_by = (args.order_by and (" order by " + args.order_by)) or ""
 
 		self.validate_order_by_and_group_by(self.group_by)
+		# Strip GROUP BY when it's a primary-key dedup (e.g. from child-table filters
+		# that now use EXISTS) and no child tables are actually JOINed.
+		# Keeping it would break PostgreSQL when link-table columns are in SELECT.
+		if self.group_by and len(self.tables) <= 1:
+			main_pk = f"`tab{self.doctype}`.`name`"
+			if self.group_by.strip() == main_pk:
+				self.group_by = None
 		args.group_by = (self.group_by and (" group by " + self.group_by)) or ""
 
 		return args
@@ -669,7 +676,9 @@ from {tables}
 		self.conditions = []
 		self.grouped_or_conditions = []
 		self.build_filter_conditions(self.filters, self.conditions)
-		self.build_filter_conditions(self.or_filters, self.grouped_or_conditions)
+		# OR filters: each child table filter gets its own EXISTS (not grouped),
+		# so they are correctly OR'd at the outer level.
+		self.build_filter_conditions(self.or_filters, self.grouped_or_conditions, _group_child_exists=False)
 
 		# match conditions
 		if not self.flags.ignore_permissions:
@@ -677,13 +686,74 @@ from {tables}
 			if match_conditions:
 				self.conditions.append(f"({match_conditions})")
 
-	def build_filter_conditions(self, filters: Filters, conditions: list, ignore_permissions=None):
+	def build_filter_conditions(
+		self,
+		filters: Filters,
+		conditions: list,
+		ignore_permissions=None,
+		*,
+		_group_child_exists=True,
+	):
 		"""build conditions from user filters"""
 		if ignore_permissions is not None:
 			self.flags.ignore_permissions = ignore_permissions
 
+		from frappe.boot import get_additional_filters_from_hooks
+
+		additional_filters_config = get_additional_filters_from_hooks()
+
+		child_table_filters: dict[str, list] = defaultdict(list)
+		regular_filters: list = []
+
 		for f in filters:
+			parsed = get_filter(self.doctype, f, additional_filters_config)
+			tname = "`tab" + parsed.doctype + "`"
+			if tname not in self.tables and self.get_meta(parsed.doctype).istable:
+				child_table_filters[tname].append(f)
+			else:
+				regular_filters.append(f)
+
+		for f in regular_filters:
 			conditions.append(self.prepare_filter_condition(f))
+
+		for tname, ct_filters in child_table_filters.items():
+			parent_name = cast_name(f"{self.tables[0]}.name")
+			if _group_child_exists:
+				# AND filters: group into single EXISTS for same-row semantics.
+				inner_conditions = [
+					self.prepare_filter_condition(f, _skip_table_append=True) for f in ct_filters
+				]
+				# Handle tautologies/contradictions that prepare_filter_condition
+				# may return for empty IN/NOT IN lists (e.g. "1=1", "1=0").
+				# "1=1" inside EXISTS would wrongly exclude parents with no child rows,
+				# "1=0" inside EXISTS is correct (always false).
+				inner_conditions = [c for c in inner_conditions if c != "1=1"]
+				if "1=0" in inner_conditions:
+					conditions.append("1=0")
+				elif inner_conditions:
+					conditions.append(
+						f"EXISTS (SELECT 1 FROM {tname}"
+						f" WHERE {tname}.parenttype = {frappe.db.escape(self.doctype)}"
+						f" AND {tname}.parent = {parent_name}"
+						f" AND {' AND '.join(inner_conditions)})"
+					)
+				# else: all conditions were "1=1" (tautologies), no filter needed
+			else:
+				# OR filters: each filter gets its own EXISTS so they are
+				# correctly OR'd at the outer level.
+				for f in ct_filters:
+					inner_condition = self.prepare_filter_condition(f, _skip_table_append=True)
+					if inner_condition == "1=1":
+						conditions.append("1=1")
+					elif inner_condition == "1=0":
+						conditions.append("1=0")
+					else:
+						conditions.append(
+							f"EXISTS (SELECT 1 FROM {tname}"
+							f" WHERE {tname}.parenttype = {frappe.db.escape(self.doctype)}"
+							f" AND {tname}.parent = {parent_name}"
+							f" AND {inner_condition})"
+						)
 
 	def remove_field(self, idx: int):
 		if self.as_list:
@@ -791,7 +861,7 @@ from {tables}
 			else:
 				self.remove_field(i)
 
-	def prepare_filter_condition(self, ft: FilterTuple) -> str:
+	def prepare_filter_condition(self, ft: FilterTuple, *, _skip_table_append=False) -> str:
 		"""Return a filter condition in the format:
 
 		ifnull(`tabDocType`.`fieldname`, fallback) operator "value"
@@ -805,7 +875,7 @@ from {tables}
 		f: FilterTuple = get_filter(self.doctype, ft, additional_filters_config)
 
 		tname = "`tab" + f.doctype + "`"
-		if tname not in self.tables:
+		if not _skip_table_append and tname not in self.tables:
 			self.append_table(tname)
 
 		column_name = cast_name(f.fieldname if "ifnull(" in f.fieldname else f"{tname}.`{f.fieldname}`")

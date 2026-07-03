@@ -182,6 +182,158 @@ class TestDBQuery(IntegrationTestCase):
 		self.assertIn("parent 1 child record 2", parent1_children)
 		self.assertEqual(results2[0].child_title, "parent 2 child record 1")
 
+	def test_child_table_filter_uses_exists(self):
+		"""Child-table filters should use EXISTS subquery, not LEFT JOIN + GROUP BY.
+
+		This prevents PostgreSQL errors when link-table fetch columns
+		(from show_title_field_in_link) are in SELECT with GROUP BY.
+		"""
+		note = frappe.get_doc(
+			doctype="Note",
+			title=f"Test Exists {frappe.utils.random_string(8)}",
+			content="test",
+			seen_by=[{"user": "Administrator"}],
+		).insert()
+
+		# Filter by child table — should use EXISTS, not JOIN
+		result = frappe.get_all(
+			"Note",
+			filters=[["Note Seen By", "user", "=", "Administrator"]],
+			fields=["name", "title"],
+		)
+		self.assertTrue(any(r.name == note.name for r in result))
+
+		# Verify child table is NOT in the query's tables (no JOIN)
+		query = DatabaseQuery("Note")
+		query.filters = [["Note Seen By", "user", "=", "Administrator"]]
+		query.fields = ["name", "title"]
+		query.prepare_args()
+		# Child table should not be joined — EXISTS is used instead
+		self.assertEqual(len(query.tables), 1)
+		self.assertEqual(query.tables[0], "`tabNote`")
+
+		note.delete()
+
+	def test_child_table_filter_with_group_by_stripped(self):
+		"""GROUP BY primary key should be stripped when no child tables are JOINed."""
+		note = frappe.get_doc(
+			doctype="Note",
+			title=f"Test GroupBy {frappe.utils.random_string(8)}",
+			content="test",
+			seen_by=[{"user": "Administrator"}],
+		).insert()
+
+		# Simulate what the frontend sends: child table filter + group_by
+		result = frappe.get_all(
+			"Note",
+			filters=[["Note Seen By", "user", "=", "Administrator"]],
+			fields=["name", "title"],
+			group_by="`tabNote`.`name`",
+		)
+		self.assertTrue(any(r.name == note.name for r in result))
+
+		# Verify GROUP BY is stripped since no child tables are JOINed
+		query = DatabaseQuery("Note")
+		query.filters = [["Note Seen By", "user", "=", "Administrator"]]
+		query.fields = ["name", "title"]
+		query.group_by = "`tabNote`.`name`"
+		args = query.prepare_args()
+		self.assertEqual(args.group_by, "")
+
+		note.delete()
+
+	def test_child_table_in_fields_still_uses_join(self):
+		"""When child table is in both fields and filters, JOIN is used (not EXISTS)."""
+		note = frappe.get_doc(
+			doctype="Note",
+			title=f"Test Join {frappe.utils.random_string(8)}",
+			content="test",
+			seen_by=[{"user": "Administrator"}],
+		).insert()
+
+		# Child table in fields → table is extracted → JOIN is used
+		result = frappe.get_all(
+			"Note",
+			filters=[["Note Seen By", "user", "=", "Administrator"]],
+			fields=["name", "seen_by.user as seen_user"],
+			group_by="`tabNote`.`name`",
+		)
+		self.assertTrue(any(r.name == note.name for r in result))
+
+		note.delete()
+
+	def test_child_table_multiple_filters_same_row_semantics(self):
+		"""Multiple AND filters on same child table must match the SAME row."""
+		note = frappe.get_doc(
+			doctype="Note",
+			title=f"Test SameRow {frappe.utils.random_string(8)}",
+			content="test",
+			seen_by=[
+				{"user": "Administrator"},
+				{"user": "Guest"},
+			],
+		).insert()
+
+		# Both filters on same child table — grouped into single EXISTS
+		# This means one child row must satisfy BOTH conditions.
+		# "Administrator" != "Guest", so no single row matches both → empty result.
+		result = frappe.get_all(
+			"Note",
+			filters=[
+				["Note Seen By", "user", "=", "Administrator"],
+				["Note Seen By", "user", "=", "Guest"],
+			],
+			fields=["name"],
+		)
+		# No single child row has user=Administrator AND user=Guest
+		self.assertFalse(any(r.name == note.name for r in result))
+
+		# Verify they are grouped into a single EXISTS
+		query = DatabaseQuery("Note")
+		query.filters = [
+			["Note Seen By", "user", "=", "Administrator"],
+			["Note Seen By", "user", "=", "Guest"],
+		]
+		query.fields = ["name"]
+		query.prepare_args()
+		self.assertEqual(len(query.tables), 1)
+
+		note.delete()
+
+	def test_child_table_or_filters_separate_exists(self):
+		"""OR filters on child tables should each get their own EXISTS."""
+		note = frappe.get_doc(
+			doctype="Note",
+			title=f"Test OR {frappe.utils.random_string(8)}",
+			content="test",
+			seen_by=[{"user": "Administrator"}],
+		).insert()
+
+		# OR filter: at least one condition must match
+		result = frappe.get_all(
+			"Note",
+			filters={"name": note.name},
+			or_filters=[
+				["Note Seen By", "user", "=", "Administrator"],
+				["Note Seen By", "user", "=", "NonExistentUser"],
+			],
+			fields=["name"],
+		)
+		self.assertTrue(any(r.name == note.name for r in result))
+
+		# Verify child table is NOT JOINed (EXISTS is used)
+		query = DatabaseQuery("Note")
+		query.filters = [["Note", "name", "=", note.name]]
+		query.or_filters = [
+			["Note Seen By", "user", "=", "Administrator"],
+			["Note Seen By", "user", "=", "NonExistentUser"],
+		]
+		query.fields = ["name"]
+		query.prepare_args()
+		self.assertEqual(len(query.tables), 1)
+
+		note.delete()
+
 	def test_link_field_syntax(self):
 		todo = frappe.get_doc(doctype="ToDo", description="Test ToDo", allocated_to="Administrator").insert()
 		result = frappe.get_all(
